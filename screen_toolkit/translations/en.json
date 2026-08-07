@@ -1,0 +1,7 @@
+{
+  "settings.screenshot_directory.label": "Screenshot folder",
+  "settings.screenshot_directory.description": "Folder used when saving screenshots from Satty.",
+  "settings.recording_directory.label": "Recording folder",
+  "settings.recording_directory.description": "Folder used by Save and Save & Copy.",
+  "settings.show_cursor.label": "Show cursor while recording"
+}

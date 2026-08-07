@@ -1,0 +1,375 @@
+#!/usr/bin/env bash
+set -u
+
+runtime_base="${XDG_RUNTIME_DIR:-/tmp}"
+runtime_dir="$runtime_base/noctalia-screen-toolkit"
+meta="$runtime_dir/recording.json"
+state_base="${XDG_STATE_HOME:-$HOME/.local/state}"
+plugin_data_dir="$state_base/noctalia/plugins/data/ball/screen_toolkit"
+review_state="$plugin_data_dir/review.json"
+mkdir -p "$runtime_dir"
+mkdir -p "$plugin_data_dir"
+
+COMPOSITOR=""
+NIRI_GAPS=7
+NIRI_TOP_INSET=27
+NIRI_BOTTOM_EDGE=3
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+cancel() { exit 130; }
+need() { command -v "$1" >/dev/null 2>&1 || die "Missing dependency: $1"; }
+json() { jq -c "$@"; }
+
+detect_compositor() {
+  if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+    COMPOSITOR=hyprland
+  elif [[ -n "${NIRI_SOCKET:-}" ]] && niri msg version >/dev/null 2>&1; then
+    COMPOSITOR=niri
+    export NIRI_SOCKET WAYLAND_DISPLAY
+  else
+    die "Unsupported compositor: need Hyprland or Niri"
+  fi
+}
+
+require_compositor_tool() {
+  case "$COMPOSITOR" in
+    hyprland) need hyprctl ;;
+    niri) need niri ;;
+  esac
+}
+
+expand_directory() {
+  local value=${1:-} fallback=$2
+  [[ -n "$value" ]] || value=$fallback
+  case "$value" in
+    "~") printf '%s\n' "$HOME" ;;
+    "~/"*) printf '%s/%s\n' "$HOME" "${value:2}" ;;
+    /*) printf '%s\n' "$value" ;;
+    *) die "Save directory must be an absolute path or start with ~/" ;;
+  esac
+}
+
+emit_review() {
+  local path=$1 thumb=$2 summary=$3
+  jq -nc --arg path "$path" --arg thumbnail "$thumb" --arg summary "$summary" \
+    '{path:$path,thumbnail:$thumbnail,summary:$summary}' | tee "$review_state"
+}
+
+focused_output() {
+  case "$COMPOSITOR" in
+    hyprland)
+      hyprctl monitors -j | jq -er '.[] | select(.focused == true) | .name' | head -n1
+      ;;
+    niri)
+      niri msg --json focused-output | jq -er '.name'
+      ;;
+  esac
+}
+
+niri_geometry_filter() {
+  cat <<'JQ'
+    def col_x($ws_windows; $col):
+      if $col <= 1 then 0
+      else ([range(1; $col) as $c | ($ws_windows | map(select(.layout.pos_in_scrolling_layout[0] == $c)) | .[0].layout.tile_size[0] // 0)] | add // 0) + ($gaps * ($col - 1))
+      end;
+    def tile_y($ws_windows; $col; $row):
+      if $row <= 1 then 0
+      else ([range(1; $row) as $r | ($ws_windows | map(select(.layout.pos_in_scrolling_layout == [$col, $r])) | .[0].layout.tile_size[1] // 0)] | add // 0) + ($gaps * ($row - 1))
+      end;
+    def layout_width($ws_windows):
+      [$ws_windows[] | select(.layout.pos_in_scrolling_layout != null)
+       | col_x($ws_windows; .layout.pos_in_scrolling_layout[0]) + .layout.tile_size[0]] | max // 0;
+    def scroll_pos($ws; $ws_windows; $ref; $logical):
+      if ($ws | has("scrolling_view_pos")) and ($ws.scrolling_view_pos != null) then $ws.scrolling_view_pos
+      elif layout_width($ws_windows) <= ($logical.width - 2 * $gaps) then -$gaps
+      elif ($ref != null) and ($ref.layout.pos_in_scrolling_layout != null) then
+        col_x($ws_windows; $ref.layout.pos_in_scrolling_layout[0]) - $gaps
+      else -$gaps end;
+    def region_for($win; $all; $ws_map; $out_map; $scroll_ref):
+      ($ws_map[($win.workspace_id|tostring)]) as $ws
+      | ($out_map[$ws.output]) as $logical
+      | ($all | map(select(.workspace_id == $win.workspace_id))) as $ws_windows
+      | if $win.is_floating and ($win.layout.tile_pos_in_workspace_view != null) then
+          "\(($logical.x + ($win.layout.tile_pos_in_workspace_view[0]|floor))),\(($logical.y + ($win.layout.tile_pos_in_workspace_view[1]|floor))) \($win.layout.tile_size[0]|floor)x\($win.layout.tile_size[1]|floor)"
+        elif ($win.layout.pos_in_scrolling_layout != null) then
+          ($win.layout.pos_in_scrolling_layout[0]) as $col
+          | ($win.layout.pos_in_scrolling_layout[1]) as $row
+          | (scroll_pos($ws; $ws_windows; $scroll_ref; $logical)) as $scroll
+          | (col_x($ws_windows; $col) - $scroll) as $vx
+          | (tile_y($ws_windows; $col; $row)) as $vy
+          | ($logical.x + ($vx|floor)) as $x
+          | ($logical.y + $top_inset + ($vy|floor) + $gaps) as $y
+          | ($win.layout.tile_size[0]|floor) as $w
+          | (($win.layout.tile_size[1] + $bottom_edge)|ceil) as $h
+          | "\($x),\($y) \($w)x\($h)"
+        else empty end;
+    def region_for_visible($win; $all; $ws_map; $out_map):
+      ($ws_map[($win.workspace_id|tostring)]) as $ws
+      | ($all | map(select(.workspace_id == $win.workspace_id))) as $ws_windows
+      | ($ws_windows | map(select(.id == $ws.active_window_id)) | .[0]) as $active
+      | region_for($win; $all; $ws_map; $out_map; $active);
+JQ
+}
+
+niri_window_lines() {
+  local windows workspaces outputs filter
+  windows="$(niri msg --json windows)" || die "Could not query Niri windows"
+  workspaces="$(niri msg --json workspaces)" || die "Could not query Niri workspaces"
+  outputs="$(niri msg --json outputs)" || die "Could not query Niri outputs"
+  filter="$(niri_geometry_filter)"
+  jq -r --argjson gaps "$NIRI_GAPS" --argjson top_inset "$NIRI_TOP_INSET" --argjson bottom_edge "$NIRI_BOTTOM_EDGE" --argjson workspaces "$workspaces" --argjson outputs "$outputs" "$filter
+    def visible_on_output(\$x; \$y; \$w; \$h; \$logical):
+      (\$x + \$w > \$logical.x) and (\$y + \$h > \$logical.y)
+      and (\$x < \$logical.x + \$logical.width) and (\$y < \$logical.y + \$logical.height);
+    (\$workspaces | map(select(.is_active)) | map({(.id|tostring): .}) | add) as \$active_ws_map
+    | (\$outputs | map({(.name): .logical}) | add) as \$out_map
+    | . as \$all
+    | \$all[]
+    | select(\$active_ws_map[(.workspace_id|tostring)] != null) as \$win
+    | region_for_visible(\$win; \$all; (\$workspaces | map({(.id|tostring): .}) | add); \$out_map) as \$geom
+    | (\$geom | capture(\"^(?<x>-?[0-9]+),(?<y>-?[0-9]+) (?<w>[0-9]+)x(?<h>[0-9]+)\$\")) as \$parts
+    | select(visible_on_output(\$parts.x | tonumber; \$parts.y | tonumber; \$parts.w | tonumber; \$parts.h | tonumber; \$out_map[\$active_ws_map[(\$win.workspace_id|tostring)].output]))
+    | \"\(\$geom)\\t\(\$win.title // \$win.app_id // \"Window\" | gsub(\"[\\\\t\\\\r\\\\n]+\"; \" \"))\"
+  " <<<"$windows"
+}
+
+hyprland_window_region() {
+  local clients monitors
+  monitors="$(hyprctl monitors -j)" || die "Could not query Hyprland monitors"
+  clients="$(hyprctl clients -j)" || die "Could not query Hyprland clients"
+  jq -r --argjson monitors "$monitors" '
+    [$monitors[] | select(.activeWorkspace.id != null) | .activeWorkspace.id] as $active
+    | .[]
+    | select(.mapped != false and (.workspace.id as $id | $active | index($id)))
+    | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])\t\((.title // .class // "Window") | gsub("[\\t\\r\\n]+"; " "))"
+  ' <<<"$clients" | slurp -r -f '%x,%y %wx%h' || cancel
+}
+
+niri_window_region_slurp() {
+  niri_window_lines | slurp -r -f '%x,%y %wx%h' || cancel
+}
+
+niri_pick_window_id() {
+  local picked id
+  while true; do
+    picked="$(niri msg --json pick-window)" || cancel
+    if id="$(jq -er 'select(type == "object") | .id' <<<"$picked")"; then
+      printf '%s\n' "$id"
+      return
+    fi
+  done
+}
+
+window_region() {
+  case "$COMPOSITOR" in
+    hyprland) hyprland_window_region ;;
+    niri) niri_window_region_slurp ;;
+  esac
+}
+
+free_region() {
+  slurp -f '%x,%y %wx%h' || cancel
+}
+
+select_region() {
+  case "$1" in
+    window) window_region ;;
+    region) free_region ;;
+    *) die "Invalid region mode: $1" ;;
+  esac
+}
+
+region_gsr() {
+  local region=$1 x y w h count
+  read -r x y w h < <(sed -E 's/^(-?[0-9]+),(-?[0-9]+) ([0-9]+)x([0-9]+)$/\1 \2 \3 \4/' <<<"$region")
+  [[ -n "${h:-}" ]] || die "Invalid selected region"
+  case "$COMPOSITOR" in
+    hyprland)
+      count="$(hyprctl monitors -j | jq --argjson x "$x" --argjson y "$y" --argjson w "$w" --argjson h "$h" '[.[] | select($x >= .x and $y >= .y and ($x+$w) <= (.x+.width) and ($y+$h) <= (.y+.height))] | length')"
+      ;;
+    niri)
+      count="$(niri msg --json outputs | jq --argjson x "$x" --argjson y "$y" --argjson w "$w" --argjson h "$h" '[.[] | .logical as $l | select($x >= $l.x and $y >= $l.y and ($x+$w) <= ($l.x + $l.width) and ($y+$h) <= ($l.y + $l.height))] | length')"
+      ;;
+  esac
+  [[ "$count" == 1 ]] || die "Recording rectangles must fit entirely within one output"
+  printf '%sx%s+%s+%s\n' "$w" "$h" "$x" "$y"
+}
+
+screenshot() {
+  local mode=${1:-} save_dir temp output region
+  detect_compositor
+  for tool in grim slurp satty wl-copy jq; do need "$tool"; done
+  require_compositor_tool
+  save_dir="$(expand_directory "${2:-}" "~/Pictures/Screenshots")" || exit $?
+  temp="$(mktemp --tmpdir="$runtime_dir" screenshot.XXXXXX.png)" || die "Could not create temporary capture"
+  trap 'rm -f -- "$temp"' EXIT
+  sleep 0.25
+  case "$mode" in
+    full)
+      output="$(focused_output)" || die "No focused output"
+      grim -o "$output" "$temp" || die "grim failed"
+      ;;
+    window)
+      if [[ "$COMPOSITOR" == niri ]]; then
+        region="$(niri_pick_window_id)" || cancel
+        unlink "$temp" || die "Could not prepare Niri screenshot path"
+        niri msg action screenshot-window --id "$region" --path "$temp" --write-to-disk true >/dev/null \
+          || die "Niri failed to capture selected window"
+        for _ in {1..20}; do
+          [[ -s "$temp" ]] && break
+          sleep 0.05
+        done
+      else
+        region="$(select_region "$mode")" || cancel
+        grim -g "$region" "$temp" 2>/dev/null || die "grim failed for region: $region"
+      fi
+      [[ -s "$temp" ]] || die "Window capture produced an empty image"
+      ;;
+    region)
+      region="$(select_region "$mode")" || cancel
+      grim -g "$region" "$temp" 2>/dev/null || die "grim failed for region: $region"
+      [[ -s "$temp" ]] || die "grim produced an empty capture for region: $region"
+      ;;
+    *) die "Usage: screen-toolkit screenshot full|window|region" ;;
+  esac
+  mkdir -p "$save_dir" || die "Could not create screenshot directory: $save_dir"
+  satty --filename "$temp" \
+    --output-filename "$save_dir/screenshot_%Y%m%d_%H%M%S.png" \
+    --copy-command wl-copy --early-exit all || cancel
+}
+
+owned_pid() {
+  [[ -f "$meta" ]] || return 1
+  local pid path cmdline
+  pid="$(jq -er '.pid' "$meta" 2>/dev/null)" || return 1
+  path="$(jq -er '.path' "$meta" 2>/dev/null)" || return 1
+  [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/cmdline" ]] || return 1
+  cmdline="$(tr '\0' ' ' <"/proc/$pid/cmdline")"
+  [[ "$cmdline" == *gpu-screen-recorder* && "$cmdline" == *"$path"* ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+record_start() {
+  local mode=${1:-} audio=${2:-system} cursor=${3:-yes} target region staged pid audio_source=""
+  local -a region_args=() portal_args=()
+  detect_compositor
+  for tool in gpu-screen-recorder jq slurp ffmpeg ffprobe wl-copy; do need "$tool"; done
+  require_compositor_tool
+  owned_pid >/dev/null 2>&1 && die "A Screen Toolkit recording is already active"
+  pgrep -f '^gpu-screen-recorder( |$)' >/dev/null 2>&1 && die "Another GPU Screen Recorder process is already active"
+  sleep 0.25
+  case "$mode" in
+    full) target="$(focused_output)" || die "No focused output" ;;
+    window)
+      if [[ "$COMPOSITOR" == niri ]]; then
+        target="portal"
+        portal_args=(-restore-portal-session no)
+      else
+        region="$(select_region "$mode")" || cancel
+        target="region"
+        region_args=(-region "$(region_gsr "$region")") || exit $?
+      fi
+      ;;
+    region)
+      region="$(select_region "$mode")" || cancel
+      target="region"
+      region_args=(-region "$(region_gsr "$region")") || exit $?
+      ;;
+    *) die "Usage: screen-toolkit record-start full|window|region audio cursor" ;;
+  esac
+  case "$audio" in
+    none) ;;
+    system) audio_source="default_output" ;;
+    microphone) audio_source="default_input" ;;
+    both) audio_source="default_output|default_input" ;;
+    *) die "Invalid audio mode: $audio" ;;
+  esac
+  staged="$runtime_dir/recording-$(LC_ALL=C date +%Y%m%d-%H%M%S)-$$.mp4"
+  : >"$runtime_dir/gpu-screen-recorder.log"
+  args=(-w "$target" "${region_args[@]}" "${portal_args[@]}" -f 60 -k h264 -q very_high -cursor "$cursor" -c mp4 -o "$staged")
+  [[ -z "$audio_source" ]] || args+=(-a "$audio_source")
+  gpu-screen-recorder "${args[@]}" >>"$runtime_dir/gpu-screen-recorder.log" 2>&1 &
+  pid=$!
+  sleep 0.4
+  kill -0 "$pid" 2>/dev/null || { tail -n 20 "$runtime_dir/gpu-screen-recorder.log" >&2; rm -f -- "$staged"; die "Recorder failed to start"; }
+  jq -n --argjson pid "$pid" --arg path "$staged" --arg started "$(date +%s)" '{pid:$pid,path:$path,started:($started|tonumber)}' >"$meta"
+}
+
+record_stop() {
+  local pid path deadline duration size thumb summary
+  need jq; need ffmpeg; need ffprobe
+  pid="$(owned_pid)" || die "No valid Screen Toolkit recording process"
+  path="$(jq -er '.path' "$meta")"
+  kill -INT "$pid" || die "Could not signal recorder"
+  deadline=$((SECONDS + 10))
+  while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.2; done
+  if kill -0 "$pid" 2>/dev/null; then
+    owned_pid >/dev/null || die "Recorder identity changed while finalizing"
+    kill -TERM "$pid" 2>/dev/null || true
+    sleep 1
+  fi
+  if kill -0 "$pid" 2>/dev/null; then
+    owned_pid >/dev/null || die "Recorder identity changed before forced stop"
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  [[ -s "$path" ]] || die "Recorder produced no MP4; see $runtime_dir/gpu-screen-recorder.log"
+  rm -f -- "$meta"
+  duration="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$path")" || die "Could not read MP4 duration"
+  size="$(stat -c %s "$path")"
+  thumb="${path%.mp4}.jpg"
+  ffmpeg -nostdin -v error -y -ss "$(awk -v d="$duration" 'BEGIN { printf "%.3f", d/2 }')" -i "$path" -frames:v 1 "$thumb" || die "Could not generate review thumbnail"
+  summary="$(awk -v d="$duration" -v s="$size" 'BEGIN { printf "%.1f seconds · %.1f MiB", d, s/1048576 }')"
+  emit_review "$path" "$thumb" "$summary"
+}
+
+review_info() {
+  local path thumb duration size summary
+  need ffmpeg; need ffprobe; need jq
+  path="$(find "$runtime_dir" -maxdepth 1 -type f -name 'recording-*.mp4' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)"
+  [[ -n "$path" && -s "$path" ]] || exit 3
+  duration="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$path")" || die "Could not read MP4 duration"
+  size="$(stat -c %s "$path")"
+  thumb="${path%.mp4}.jpg"
+  if [[ ! -s "$thumb" ]]; then
+    ffmpeg -nostdin -v error -y -ss "$(awk -v d="$duration" 'BEGIN { printf "%.3f", d/2 }')" -i "$path" -frames:v 1 "$thumb" || die "Could not generate review thumbnail"
+  fi
+  summary="$(awk -v d="$duration" -v s="$size" 'BEGIN { printf "%.1f seconds · %.1f MiB", d, s/1048576 }')"
+  emit_review "$path" "$thumb" "$summary"
+}
+
+review() {
+  local action=${1:-} save_dir path thumb target uri
+  save_dir="$(expand_directory "${2:-}" "~/Videos/Recordings")" || exit $?
+  path="$(find "$runtime_dir" -maxdepth 1 -type f -name 'recording-*.mp4' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)"
+  [[ -n "$path" && -s "$path" ]] || die "No staged recording to review"
+  thumb="${path%.mp4}.jpg"
+  case "$action" in
+    play) xdg-open "$path" >/dev/null 2>&1 & ;;
+    copy)
+      uri="file://${path// /%20}"
+      printf '%s\r\n' "$uri" | wl-copy --type text/uri-list
+      ;;
+    save|save-copy)
+      mkdir -p "$save_dir" || die "Could not create recording directory: $save_dir"
+      target="$save_dir/recording_$(LC_ALL=C date +%Y%m%d_%H%M%S).mp4"
+      mv -- "$path" "$target"
+      rm -f -- "$thumb"
+      if [[ "$action" == save-copy ]]; then
+        uri="file://${target// /%20}"
+        printf '%s\r\n' "$uri" | wl-copy --type text/uri-list
+      fi
+      rm -f -- "$review_state"
+      ;;
+    discard) rm -f -- "$path" "$thumb" "$review_state" ;;
+    *) die "Usage: screen-toolkit review play|save|copy|save-copy|discard" ;;
+  esac
+}
+
+case "${1:-}" in
+  screenshot) shift; screenshot "$@" ;;
+  record-start) shift; record_start "$@" ;;
+  record-stop) shift; record_stop "$@" ;;
+  review) shift; review "$@" ;;
+  review-info) review_info ;;
+  *) die "Usage: screen-toolkit screenshot|record-start|record-stop|review|review-info ..." ;;
+esac

@@ -1,0 +1,46 @@
+id = "ball/screen_toolkit"
+name = "Screen Toolkit"
+version = "1.0.0"
+plugin_api = 8
+author = "ball"
+license = "MIT"
+description = "Focused-output screenshots and staged MP4 recordings for Hyprland and Niri."
+tags = ["screenshot", "recording", "hyprland", "niri"]
+icon = "camera"
+dependencies = ["grim", "slurp", "satty", "wl-copy", "jq", "ffmpeg", "ffprobe", "gpu-screen-recorder"]
+
+[[setting]]
+key = "screenshot_directory"
+type = "folder"
+label_key = "settings.screenshot_directory.label"
+description_key = "settings.screenshot_directory.description"
+default = "~/Pictures/Screenshots"
+
+[[setting]]
+key = "recording_directory"
+type = "folder"
+label_key = "settings.recording_directory.label"
+description_key = "settings.recording_directory.description"
+default = "~/Videos/Recordings"
+
+[[setting]]
+key = "show_cursor"
+type = "bool"
+label_key = "settings.show_cursor.label"
+default = true
+
+[[service]]
+id = "service"
+entry = "service.luau"
+
+[[widget]]
+id = "toolkit"
+entry = "widget.luau"
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 440
+height = 430
+placement = "floating"
+position = "center"

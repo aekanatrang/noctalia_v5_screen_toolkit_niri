@@ -1,0 +1,12 @@
+[[plugin]]
+id = "ball/screen_toolkit"
+name = "Screen Toolkit"
+version = "1.0.0"
+author = "ball"
+license = "MIT"
+icon = "camera"
+description = "Focused-output screenshots and staged MP4 recordings for Hyprland and Niri."
+deprecated = false
+plugin_api = 8
+tags = ["screenshot", "recording", "hyprland", "niri"]
+dependencies = ["grim", "slurp", "satty", "wl-copy", "jq", "ffmpeg", "ffprobe", "gpu-screen-recorder"]
